@@ -5,9 +5,11 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -16,8 +18,10 @@ if str(_REPO_ROOT) not in sys.path:
 from silisense.airlock import (
     AudioAuthorizationGate,
     RaplSysfsReader,
+    query_nvidia_smi_extended,
     query_proc_irq_and_cpu_khz,
     validate_endpoint_path,
+    validate_readonly_nvidia_smi_argv,
 )
 from silisense.errors import HardwareExitCode, SiliSensePermissionError, SiliSenseValueError
 from silisense.frame64 import (
@@ -197,6 +201,64 @@ class TestAirlockAndFrame64R5(unittest.TestCase):
         d1 = domain_tree_leaf_sha256("a/b.json", h_empty)
         d2 = domain_tree_leaf_sha256("a/b.jso", h_empty)
         self.assertNotEqual(d1, d2)
+
+    def test_04_readonly_nvidia_smi_allowlist_and_extended_query(self) -> None:
+        ok_cmd = validate_readonly_nvidia_smi_argv([
+            "nvidia-smi",
+            "--id=00000000:01:00.0",
+            "--query-gpu=index,uuid,pstate,clocks_event_reasons.active",
+            "--format=csv,noheader,nounits",
+        ])
+        self.assertEqual(ok_cmd[0], "nvidia-smi")
+
+        for bad_cmd in (
+            ["nvidia-smi", "-lgc", "135,135", "--query-gpu=pstate"],
+            ["/tmp/nvidia-smi", "--query-gpu=pstate"],
+            ["nvidia-smi", "-i", "-rgc", "--query-gpu=pstate"],
+            ["nvidia-smi", "--query-gpu=pstate", "--format=noheader"],
+        ):
+            with self.assertRaises(SiliSenseValueError) as bad_ctx:
+                validate_readonly_nvidia_smi_argv(bad_cmd)
+            self.assertEqual(bad_ctx.exception.code, "ERR_MUTATION_FORBIDDEN")
+
+        ok_row = (
+            "0, GPU-11111111-2222-3333-4444-555555555555, NVIDIA GeForce RTX 3080, "
+            "0x249c10de, 00000000:01:00.0, P0, 62, 78.5, 1815, 1815, 6001, 2100, 2100, 0x0000000000000000\n"
+        )
+        with mock.patch.object(
+            subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(["nvidia-smi"], 0, stdout=ok_row, stderr=""),
+        ):
+            parsed = query_nvidia_smi_extended(gpu_target=0)
+        self.assertTrue(parsed["telemetry_complete"])
+        self.assertEqual(parsed["pstate"], 0)
+        self.assertEqual(parsed["sm_clock_mhz"], 1815)
+        self.assertEqual(parsed["max_graphics_clock_mhz"], 2100)
+        self.assertEqual(parsed["throttle_reasons_mask"], 0)
+        self.assertTrue(parsed["read_only_only"])
+
+        na_row = (
+            "0, GPU-11111111-2222-3333-4444-555555555555, NVIDIA GeForce RTX 3080, "
+            "0x249c10de, 00000000:01:00.0, [N/A], 58, 13.5, 210, 210, 405, [Not Supported], 2100, [N/A]\n"
+        )
+        with mock.patch.object(
+            subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(["nvidia-smi"], 0, stdout=na_row, stderr=""),
+        ):
+            parsed_na = query_nvidia_smi_extended(gpu_target="00000000:01:00.0")
+        self.assertFalse(parsed_na["telemetry_complete"])
+        self.assertEqual(set(parsed_na["missing_fields"]), {"pstate", "max_sm_clock_mhz", "throttle_reasons_mask"})
+
+        with mock.patch.object(
+            subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(["nvidia-smi"], 0, stdout="0, [GPU is lost], x, 0x1, 0000:01:00.0, P0, 0, 0, 0, 0, 0, 0, 0, 0x0\n", stderr=""),
+        ):
+            with self.assertRaises(SiliSenseValueError) as lost_ctx:
+                query_nvidia_smi_extended(gpu_target=0)
+            self.assertEqual(lost_ctx.exception.code, "ERR_NVIDIA_SMI_FAILED")
 
 
 if __name__ == "__main__":

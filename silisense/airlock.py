@@ -15,6 +15,7 @@ Hard Invariants:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 import math
 import os
@@ -24,7 +25,7 @@ import re
 import stat
 import subprocess
 import time
-from typing import Callable
+from typing import Any, Callable
 
 from silisense.errors import (
     HardwareExitCode,
@@ -402,4 +403,337 @@ def query_nvidia_smi_once(timeout_sec: float = 2.0, gpu_index: int = 0) -> dict[
         "gpu_temp_c": temp_c,
         "sw_power_cap_active": 1 if parts[3].lower() == "active" else 0,
         "hw_thermal_slowdown_active": 1 if parts[4].lower() == "active" else 0,
+    }
+
+
+_FORBIDDEN_SMI_FLAGS = frozenset({
+    "-lgc",
+    "--lock-gpu-clocks",
+    "-rgc",
+    "--reset-gpu-clocks",
+    "-lmc",
+    "--lock-memory-clocks",
+    "-rmc",
+    "--reset-memory-clocks",
+    "-ac",
+    "--applications-clocks",
+    "-rac",
+    "--reset-applications-clocks",
+    "-pm",
+    "--persistence-mode",
+    "-pl",
+    "--power-limit",
+    "-c",
+    "--compute-mode",
+    "-r",
+    "--gpu-reset",
+})
+
+_TRUSTED_SMI_EXECUTABLES = frozenset({
+    "nvidia-smi",
+    "nvidia-smi.exe",
+    "/usr/bin/nvidia-smi",
+    "/bin/nvidia-smi",
+    "/usr/local/bin/nvidia-smi",
+})
+
+_ALLOWED_QUERY_GPU_FIELDS = frozenset({
+    "index",
+    "uuid",
+    "name",
+    "pci.device_id",
+    "pci.bus_id",
+    "pstate",
+    "temperature.gpu",
+    "power.draw",
+    "power.limit",
+    "memory.used",
+    "memory.total",
+    "memory.free",
+    "utilization.gpu",
+    "utilization.memory",
+    "clocks.current.graphics",
+    "clocks.current.sm",
+    "clocks.current.memory",
+    "clocks.gr",
+    "clocks.sm",
+    "clocks.mem",
+    "clocks.max.graphics",
+    "clocks.max.sm",
+    "clocks.max.memory",
+    "clocks_event_reasons.active",
+    "clocks_event_reasons.sw_power_cap",
+    "clocks_event_reasons.hw_thermal_slowdown",
+    "clocks_throttle_reasons.active",
+    "clocks_throttle_reasons.sw_power_cap",
+    "clocks_throttle_reasons.hw_thermal_slowdown",
+})
+
+_ALLOWED_QUERY_APPS_FIELDS = frozenset({
+    "pid",
+    "process_name",
+    "used_memory",
+    "gpu_uuid",
+    "gpu_name",
+    "gpu_bus_id",
+    "gpu_serial",
+})
+
+_ALLOWED_SMI_FORMAT_TOKENS = frozenset({"csv", "noheader", "nounits"})
+_SMI_PCI_BUS_RE = re.compile(r"^[0-9A-Fa-f]{4,8}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-9A-Fa-f]$")
+_SMI_UUID_RE = re.compile(r"^GPU-[0-9A-Fa-f-]+$", re.IGNORECASE)
+
+
+def _validate_smi_target(target: str) -> None:
+    is_idx = len(target) <= 16 and target.isascii() and target.isdigit()
+    is_pci = _SMI_PCI_BUS_RE.match(target) is not None
+    is_uuid = _SMI_UUID_RE.match(target) is not None
+    require_ok(
+        is_idx or is_pci or is_uuid,
+        "ERR_MUTATION_FORBIDDEN",
+        f"invalid GPU target for nvidia-smi: {target!r}",
+    )
+
+
+def _validate_smi_csv_items(raw_csv: str, allowed: frozenset[str], kind: str) -> list[str]:
+    parts = raw_csv.split(",")
+    for part in parts:
+        require_ok(
+            bool(part) and part == part.strip() and part.lower() in allowed,
+            "ERR_MUTATION_FORBIDDEN",
+            f"disallowed {kind} item: {part!r}",
+        )
+    return [p.lower() for p in parts]
+
+
+def validate_readonly_nvidia_smi_argv(argv: Sequence[str]) -> list[str]:
+    """Fail-closed allowlist ensuring only read-only `nvidia-smi` queries may run."""
+    require_ok(
+        isinstance(argv, Sequence) and not isinstance(argv, (str, bytes)),
+        "ERR_INVALID_ARG",
+        "argv must be a sequence of strings",
+        exit_code=HardwareExitCode.PREFLIGHT_FAIL,
+    )
+    require_ok(len(argv) >= 2, "ERR_MUTATION_FORBIDDEN", "empty or underspecified nvidia-smi argv")
+    tokens = list(argv)
+    for tok in tokens:
+        require_ok(
+            type(tok) is str and bool(tok),
+            "ERR_INVALID_ARG",
+            "argv elements must be non-empty strings",
+            exit_code=HardwareExitCode.PREFLIGHT_FAIL,
+        )
+
+    require_ok(
+        tokens[0].lower() in _TRUSTED_SMI_EXECUTABLES,
+        "ERR_MUTATION_FORBIDDEN",
+        f"unexpected or untrusted nvidia-smi executable: {tokens[0]!r}",
+    )
+
+    has_query = False
+    idx = 1
+    while idx < len(tokens):
+        tok = tokens[idx]
+        low = tok.lower()
+        flag_head = low.split("=", 1)[0]
+        require_ok(
+            flag_head not in _FORBIDDEN_SMI_FLAGS,
+            "ERR_MUTATION_FORBIDDEN",
+            f"forbidden GPU clock/state mutation flag: {tok!r}",
+        )
+        if low in ("-i", "--id"):
+            require_ok(
+                idx + 1 < len(tokens),
+                "ERR_INVALID_ARG",
+                f"missing target after {tok!r}",
+                exit_code=HardwareExitCode.PREFLIGHT_FAIL,
+            )
+            _validate_smi_target(tokens[idx + 1])
+            idx += 2
+            continue
+        if low.startswith("--id=") or low.startswith("-i="):
+            _validate_smi_target(tok.split("=", 1)[1])
+            idx += 1
+            continue
+        if low.startswith("--query-gpu="):
+            _validate_smi_csv_items(tok.split("=", 1)[1], _ALLOWED_QUERY_GPU_FIELDS, "query-gpu")
+            has_query = True
+            idx += 1
+            continue
+        if low.startswith("--query-compute-apps="):
+            _validate_smi_csv_items(tok.split("=", 1)[1], _ALLOWED_QUERY_APPS_FIELDS, "query-compute-apps")
+            has_query = True
+            idx += 1
+            continue
+        if low.startswith("--format="):
+            fmt_parts = _validate_smi_csv_items(tok.split("=", 1)[1], _ALLOWED_SMI_FORMAT_TOKENS, "format")
+            require_ok("csv" in fmt_parts, "ERR_MUTATION_FORBIDDEN", "nvidia-smi --format= must include csv")
+            require_ok(len(fmt_parts) == len(set(fmt_parts)), "ERR_MUTATION_FORBIDDEN", "duplicate --format= option")
+            idx += 1
+            continue
+        raise SiliSenseValueError(
+            "ERR_MUTATION_FORBIDDEN",
+            f"unrecognized or non-readonly nvidia-smi token: {tok!r}",
+            exit_code=HardwareExitCode.SIGNAL_GATE_FAIL,
+        )
+
+    require_ok(has_query, "ERR_MUTATION_FORBIDDEN", "nvidia-smi argv missing explicit --query-gpu= or --query-compute-apps=")
+    return tokens
+
+
+def _parse_smi_opt_uint(token: str, field_name: str, missing: list[str]) -> int:
+    low = token.strip().lower()
+    if low in ("[n/a]", "[not supported]", "n/a", ""):
+        missing.append(field_name)
+        return 0
+    if token.strip().isdigit():
+        val = int(token.strip(), 10)
+        if val > 0:
+            return val
+    missing.append(field_name)
+    return 0
+
+
+def query_nvidia_smi_extended(timeout_sec: float = 2.0, gpu_target: int | str = 0) -> dict[str, Any]:
+    """Query extended GPU identity, P-state, clock domains, & 64-bit throttle mask read-only."""
+    require_ok(
+        type(timeout_sec) in (int, float) and math.isfinite(float(timeout_sec)) and float(timeout_sec) > 0.0,
+        "ERR_INVALID_ARG",
+        "timeout_sec must be finite positive number",
+        exit_code=HardwareExitCode.PREFLIGHT_FAIL,
+    )
+    if type(gpu_target) is int:
+        require_ok(gpu_target >= 0, "ERR_GPU_INDEX", "Invalid gpu_target", exit_code=HardwareExitCode.PREFLIGHT_FAIL)
+        target_str = str(gpu_target)
+    elif type(gpu_target) is str:
+        target_str = gpu_target.strip()
+        require_ok(bool(target_str), "ERR_GPU_INDEX", "Invalid gpu_target", exit_code=HardwareExitCode.PREFLIGHT_FAIL)
+    else:
+        raise SiliSenseValueError("ERR_GPU_INDEX", "Invalid gpu_target", exit_code=HardwareExitCode.PREFLIGHT_FAIL)
+
+    cmd = validate_readonly_nvidia_smi_argv([
+        "nvidia-smi",
+        f"--id={target_str}",
+        "--query-gpu=index,uuid,name,pci.device_id,pci.bus_id,pstate,temperature.gpu,power.draw,"
+        "clocks.current.graphics,clocks.current.sm,clocks.current.memory,clocks.max.sm,"
+        "clocks.max.graphics,clocks_event_reasons.active",
+        "--format=csv,noheader,nounits",
+    ])
+    try:
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=float(timeout_sec), check=False)
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+        raise SiliSenseValueError(
+            "ERR_NVIDIA_SMI_FAILED",
+            f"nvidia-smi extended query failed: {exc}",
+            exit_code=HardwareExitCode.INFRA_ERROR,
+        ) from exc
+    require_ok(
+        proc.returncode == 0,
+        "ERR_NVIDIA_SMI_FAILED",
+        proc.stderr.strip() or f"nvidia-smi returned rc={proc.returncode}",
+        exit_code=HardwareExitCode.INFRA_ERROR,
+    )
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    require_ok(len(lines) >= 1, "ERR_NVIDIA_SMI_PARSE", "Empty stdout from nvidia-smi", exit_code=HardwareExitCode.INFRA_ERROR)
+    if "[GPU is lost]" in lines[0]:
+        raise SiliSenseValueError(
+            "ERR_NVIDIA_SMI_FAILED",
+            f"nvidia-smi reported [GPU is lost]: {lines[0]!r}",
+            exit_code=HardwareExitCode.INFRA_ERROR,
+        )
+    parts = [p.strip() for p in lines[0].split(",")]
+    require_ok(len(parts) >= 14, "ERR_NVIDIA_SMI_PARSE", f"Unexpected nvidia-smi CSV: {lines[0]!r}", exit_code=HardwareExitCode.INFRA_ERROR)
+
+    idx_tok = parts[0]
+    require_ok(idx_tok.isascii() and idx_tok.isdigit(), "ERR_NVIDIA_SMI_PARSE", f"Invalid GPU index: {idx_tok!r}", exit_code=HardwareExitCode.INFRA_ERROR)
+    gpu_idx = int(idx_tok, 10)
+    uuid_tok = parts[1]
+    name_tok = ", ".join(parts[2:-11]).strip()
+    dev_id_tok = parts[-11].lower()
+    bus_id_tok = parts[-10].upper()
+    pstate_tok = parts[-9].upper()
+    temp_tok = parts[-8]
+    power_tok = parts[-7]
+    gr_tok = parts[-6]
+    sm_tok = parts[-5]
+    mem_tok = parts[-4]
+    max_sm_tok = parts[-3]
+    max_gr_tok = parts[-2]
+    thr_tok = parts[-1]
+
+    require_ok(
+        _SMI_UUID_RE.match(uuid_tok) is not None and _SMI_PCI_BUS_RE.match(bus_id_tok) is not None and bool(name_tok),
+        "ERR_NVIDIA_SMI_PARSE",
+        f"Invalid GPU identity fields in nvidia-smi output: {lines[0]!r}",
+        exit_code=HardwareExitCode.INFRA_ERROR,
+    )
+    try:
+        temp_c = int(float(temp_tok))
+        power_w = float(power_tok)
+    except ValueError as exc:
+        raise SiliSenseValueError(
+            "ERR_NVIDIA_SMI_PARSE",
+            f"Non-numeric thermal/power field in nvidia-smi output: {lines[0]!r}",
+            exit_code=HardwareExitCode.INFRA_ERROR,
+        ) from exc
+    require_ok(
+        math.isfinite(power_w) and power_w >= 0.0 and temp_c >= 0,
+        "ERR_NVIDIA_SMI_PARSE",
+        f"Invalid thermal/power value in nvidia-smi output: {lines[0]!r}",
+        exit_code=HardwareExitCode.INFRA_ERROR,
+    )
+
+    missing: list[str] = []
+    pstate = -1
+    if pstate_tok.startswith("P") and pstate_tok[1:].isdigit():
+        cand_p = int(pstate_tok[1:], 10)
+        if 0 <= cand_p <= 15:
+            pstate = cand_p
+    elif pstate_tok.isdigit():
+        cand_p = int(pstate_tok, 10)
+        if 0 <= cand_p <= 15:
+            pstate = cand_p
+    if pstate < 0:
+        missing.append("pstate")
+
+    sm_mhz = _parse_smi_opt_uint(sm_tok, "sm_clock_mhz", missing)
+    gr_mhz = _parse_smi_opt_uint(gr_tok, "graphics_clock_mhz", missing)
+    mem_mhz = _parse_smi_opt_uint(mem_tok, "mem_clock_mhz", missing)
+    max_sm_mhz = _parse_smi_opt_uint(max_sm_tok, "max_sm_clock_mhz", missing)
+    max_gr_mhz = _parse_smi_opt_uint(max_gr_tok, "max_graphics_clock_mhz", missing)
+
+    throttle_mask = 0
+    thr_low = thr_tok.lower()
+    if thr_low.startswith("0x"):
+        try:
+            throttle_mask = int(thr_low, 16)
+        except ValueError:
+            missing.append("throttle_reasons_mask")
+        else:
+            if not (0 <= throttle_mask < (1 << 64)):
+                missing.append("throttle_reasons_mask")
+                throttle_mask = 0
+    elif thr_low.isdigit():
+        throttle_mask = int(thr_low, 10)
+    else:
+        missing.append("throttle_reasons_mask")
+
+    return {
+        "gpu_index": gpu_idx,
+        "uuid": uuid_tok,
+        "name": name_tok,
+        "pci_device_id": dev_id_tok,
+        "pci_bus_id": bus_id_tok,
+        "pstate": pstate,
+        "gpu_temp_c": temp_c,
+        "gpu_power_w": power_w,
+        "graphics_clock_mhz": gr_mhz,
+        "sm_clock_mhz": sm_mhz,
+        "mem_clock_mhz": mem_mhz,
+        "max_sm_clock_mhz": max_sm_mhz,
+        "max_graphics_clock_mhz": max_gr_mhz,
+        "throttle_reasons_mask": throttle_mask,
+        "telemetry_complete": len(missing) == 0,
+        "missing_fields": missing,
+        "read_only_only": True,
     }

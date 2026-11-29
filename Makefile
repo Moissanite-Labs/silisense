@@ -20,6 +20,7 @@ test-3mode:
 		CUDA_VISIBLE_DEVICES="" PYTHONDONTWRITEBYTECODE=1 $(PYTHON) $$flags tests/run_all.py; \
 		CUDA_VISIBLE_DEVICES="" PYTHONDONTWRITEBYTECODE=1 $(PYTHON) $$flags silisense/nvml_profiler.py --self-test --json; \
 		CUDA_VISIBLE_DEVICES="" PYTHONDONTWRITEBYTECODE=1 $(PYTHON) $$flags silisense/resource_guard.py --self-test --json; \
+		CUDA_VISIBLE_DEVICES="" PYTHONDONTWRITEBYTECODE=1 $(PYTHON) $$flags silisense/clock_regime_telemetry.py --self-test --json; \
 	done
 
 bench-cpu:

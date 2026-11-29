@@ -59,3 +59,8 @@ jobs:
           python3 -I -B -W error silisense/resource_guard.py --self-test --json > /tmp/guard_we.json
           diff -u /tmp/guard_b.json /tmp/guard_ob.json
           diff -u /tmp/guard_b.json /tmp/guard_we.json
+          python3 -I -B silisense/clock_regime_telemetry.py --self-test --json > /tmp/clock_b.json
+          python3 -I -O -B silisense/clock_regime_telemetry.py --self-test --json > /tmp/clock_ob.json
+          python3 -I -B -W error silisense/clock_regime_telemetry.py --self-test --json > /tmp/clock_we.json
+          diff -u /tmp/clock_b.json /tmp/clock_ob.json
+          diff -u /tmp/clock_b.json /tmp/clock_we.json
