@@ -40,8 +40,11 @@
 |                                + Non-Scalar Krein-Holonomy Detector K_t |
 |  silisense/nvml_profiler.py    100 Hz NVML 4-Field Energy & Thermal     |
 |                                + Fail-Closed Guards & Disclaimer Tag    |
+|  silisense/clock_regime_telemetry.py                                   |
+|                                Read-Only Clock/P-State/Throttle Regime  |
+|                                + Xid-79 Fallback & <=50us Jitter Meter  |
 |  silisense/resource_guard.py   Single-Loader flock + O_NOFOLLOW + PSI   |
-|                                + GPU-Idle Check & --timeout-seconds     |
+|                                + GPU-Idle/Clock-Stable & --timeout-sec  |
 |  silisense/contention.py       Host Contention Control Sentinel         |
 |                                + Pre/Post Process & GPU-App Snapshots   |
 |                                + Pure-Q Band Stratification & Spreads   |
@@ -89,7 +92,8 @@
 ## NVML 4-Field Energy & Thermal Profiler + Host Resource Guard
 
 - **NVML 4-Field Energy & Thermal Contract (`silisense/nvml_profiler.py`, `silisense-nvml`):** `NvmlEnergyProfiler` (`NvmlEnergyMonitor`) integrates `libnvidia-ml.so.1` power samples via trapezoidal quadrature and outputs canonical `nvml_avg_power_w`, `energy_j_per_tok`, `energy_tok_per_j`, `energy_wh_run`, and `peak_temp_c` fields alongside fail-closed init/sample/duration/non-finite/thermal-ceiling/consistency checks (`validate_nvml_energy_report`). Every report unconditionally embeds `energy_power_status = "UNCONTROLLED_LAPTOP_NOT_CLAIMED"` and the mandatory uncontrolled-variables disclaimer.
-- **Single-Loader Host Resource Guard (`silisense/resource_guard.py`, `silisense-guard`):** Enforces exclusive `fcntl.flock` serialization (`0o600`, `st_nlink == 1`) with `O_DIRECTORY | O_NOFOLLOW` ancestor traversal, `/proc/meminfo` `MemAvailable` headroom, `/proc/pressure/memory` PSI `some avg10` limits, competing heavy-loader process checks, optional `--require-gpu-idle` (`nvidia-smi` MiB + compute-app checks), and `--exec` process-group `--timeout-seconds` termination with clean lock release.
+- **Single-Loader Host Resource Guard (`silisense/resource_guard.py`, `silisense-guard`):** Enforces exclusive `fcntl.flock` serialization (`0o600`, `st_nlink == 1`) with `O_DIRECTORY | O_NOFOLLOW` ancestor traversal, `/proc/meminfo` `MemAvailable` headroom, `/proc/pressure/memory` PSI `some avg10` limits, competing heavy-loader process checks, optional `--require-gpu-idle` (`nvidia-smi` MiB + compute-app checks), optional `--require-gpu-clock-stable` (`0.3s` read-only NVML pre/post stability check), and `--exec` process-group `--timeout-seconds` termination with clean lock release.
+- **Read-Only Clock-Regime Telemetry & Microsecond Jitter Meter ([`docs/CLOCK_REGIME_TELEMETRY.md`](docs/CLOCK_REGIME_TELEMETRY.md), `silisense/clock_regime_telemetry.py`, `silisense-clock`):** Strictly read-only NVML/allowlisted-`nvidia-smi` telemetry (`0` clock mutations, `0` CUDA contexts) detecting `P0`-hidden `-lgc` external clamps (`sm`/`graphics` `< 1/2` max or `APPLICATIONS_CLOCKS_SETTING`), all 64-bit throttle bits (`BOARD_LIMIT`, `RELIABILITY`, unknown bits), `TELEMETRY_INCOMPLETE` (`max_graphics_clock_mhz <= 0` or failed getters), `MIXED_IDLE_ACTIVE` transitions, `DYNAMIC_BOOST_COLLAPSE`, and Xid-79 fallen-sibling `pci.bus_id` fallback with case-insensitive UUID pinning, alongside `HiLoHiJitterMeter` (`<= 50 us`, 36-bit split-counter rollover retries) and `RegisterWindowFirewall` (`NO_READ` `[0x988000, 0x98C000)` + `PMC_BOOT_0` bus canary); live multi-attribute NVML ioctl read bundles span `4.74-9.84 ms` (~`100 ms` NVML ZOH), so `HiLoHiJitterMeter` strictly filters high-rate counter loops while `0.3s` `settle_s` certifies macroscopic clock regimes.
 
 ---
 
@@ -102,8 +106,9 @@ make test-3mode
 # Run deterministic synthetic CPU selftest (evidence_class = cpu_synthetic_preflight)
 make bench-cpu
 
-# Run standalone NVML profiler and host resource guard CPU self-tests
+# Run standalone NVML profiler, clock-regime telemetry, and host resource guard CPU self-tests
 python3 -I -B silisense/nvml_profiler.py --self-test --json
+python3 -I -B silisense/clock_regime_telemetry.py --self-test --json
 python3 -I -B silisense/resource_guard.py --self-test --json
 ```
 

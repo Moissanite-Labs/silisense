@@ -45,6 +45,12 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from silisense.clock_regime_telemetry import (
+    DEFAULT_SETTLE_S,
+    MAX_SETTLE_S,
+    ClockRegimeError,
+    probe_gpu_clock_stability,
+)
 from silisense.errors import HardwareExitCode, SiliSenseValueError
 
 
@@ -453,6 +459,10 @@ def evaluate_host_resources(
     *,
     min_mem_gib: float = DEFAULT_MIN_MEM_GIB,
     require_gpu_idle: bool = False,
+    require_gpu_clock_stable: bool = False,
+    gpu_index: int = 0,
+    gpu_uuid: str | None = None,
+    settle_seconds: float = DEFAULT_SETTLE_S,
     max_gpu_mib: float = DEFAULT_MAX_GPU_MIB,
     max_psi_avg10: float = DEFAULT_MAX_PSI_AVG10,
     lock_path: Path | None = None,
@@ -463,13 +473,26 @@ def evaluate_host_resources(
     proc_reader: Callable[[], Sequence[tuple[int, str]]] | None = None,
     ignore_pids: set[int] | None = None,
     gpu_probe: Callable[[], tuple[float, list[str]]] | None = None,
+    clock_probe: Callable[[], Mapping[str, Any]] | None = None,
     hold_lock: bool = False,
 ) -> tuple[dict[str, Any], int | None]:
-    """Validate lock, host CPU RAM, memory PSI, competing processes, and optional GPU idle."""
+    """Validate lock, host CPU RAM, memory PSI, competing processes, & optional GPU idle/clock stability."""
     min_mem = _require_pos_number(min_mem_gib, "min_mem_gib")
     max_gpu = _require_pos_number(max_gpu_mib, "max_gpu_mib")
     max_psi = _require_pos_number(max_psi_avg10, "max_psi_avg10")
     wait_s = _require_nonneg_int(wait_seconds, "wait_seconds")
+    _require(type(require_gpu_clock_stable) is bool, "INVALID_ARGUMENT", "require_gpu_clock_stable must be bool")
+    eff_gpu_idx = _require_nonneg_int(gpu_index, "gpu_index")
+    eff_settle_s = _require_pos_number(settle_seconds, "settle_seconds", allow_zero=True)
+    _require(eff_settle_s <= MAX_SETTLE_S, "INVALID_ARGUMENT", f"settle_seconds must be <= {MAX_SETTLE_S}")
+    if gpu_uuid is not None:
+        _require(type(gpu_uuid) is str and bool(gpu_uuid.strip()), "INVALID_ARGUMENT", "gpu_uuid must be non-empty str")
+    if require_gpu_clock_stable:
+        _require(
+            require_gpu_idle is True,
+            "INVALID_ARGUMENT",
+            "require_gpu_clock_stable requires require_gpu_idle=True",
+        )
 
     eff_lock = default_lock_path() if lock_path is None else lock_path
     lock_fd, holder_meta = _acquire_exclusive_lock(eff_lock, wait_seconds=wait_s)
@@ -504,6 +527,7 @@ def evaluate_host_resources(
 
         gpu_used_mib: float | None = None
         gpu_apps: list[str] = []
+        clock_stability: dict[str, Any] | None = None
         if require_gpu_idle:
             probe_fn = _default_gpu_probe if gpu_probe is None else gpu_probe
             gpu_used_mib, gpu_apps = probe_fn()
@@ -516,6 +540,38 @@ def evaluate_host_resources(
                 raise HostResourceGuardError(
                     "GPU_COMPUTE_BUSY",
                     f"active GPU compute apps present: {gpu_apps}",
+                )
+            if require_gpu_clock_stable:
+                try:
+                    raw_clock = (
+                        probe_gpu_clock_stability(
+                            gpu_index=eff_gpu_idx,
+                            settle_s=eff_settle_s,
+                            expected_uuid=gpu_uuid,
+                            allow_idle=True,
+                            require_unthrottled=True,
+                        )
+                        if clock_probe is None
+                        else clock_probe()
+                    )
+                except ClockRegimeError as exc:
+                    raise HostResourceGuardError(
+                        "CLOCK_REGIME_UNSTABLE",
+                        f"[{exc.code}] {exc.message}",
+                        exit_code=HardwareExitCode(int(exc.exit_code)),
+                    ) from exc
+                _require(
+                    isinstance(raw_clock, Mapping),
+                    "CLOCK_REGIME_UNSTABLE",
+                    "clock_probe must return mapping",
+                    exit_code=HardwareExitCode.SIGNAL_GATE_FAIL,
+                )
+                clock_stability = dict(raw_clock)
+                _require(
+                    clock_stability.get("stable") is True,
+                    "CLOCK_REGIME_UNSTABLE",
+                    f"GPU clock regime unstable ({clock_stability.get('status')}): reasons={clock_stability.get('reasons')}",
+                    exit_code=HardwareExitCode.SIGNAL_GATE_FAIL,
                 )
 
         report = {
@@ -531,8 +587,10 @@ def evaluate_host_resources(
             "psi_memory_some_avg10": psi_avg10,
             "competing_heavy_loaders": len(competing),
             "require_gpu_idle": bool(require_gpu_idle),
+            "require_gpu_clock_stable": bool(require_gpu_clock_stable),
             "gpu_used_mib": gpu_used_mib,
             "gpu_apps_count": len(gpu_apps),
+            "gpu_clock_stability": clock_stability,
         }
         if hold_lock:
             ret_fd = lock_fd
@@ -708,6 +766,52 @@ def run_self_test() -> dict[str, Any]:
                 skip_proc_scan=True,
             ),
         )
+        _expect_error(
+            "INVALID_ARGUMENT",
+            lambda: evaluate_host_resources(
+                min_mem_gib=12.0,
+                require_gpu_idle=False,
+                require_gpu_clock_stable=True,
+                lock_path=lock_ok,
+                meminfo_path=mem_ok,
+                psi_path=psi_ok,
+                skip_proc_scan=True,
+            ),
+        )
+        _expect_error(
+            "CLOCK_REGIME_UNSTABLE",
+            lambda: evaluate_host_resources(
+                min_mem_gib=12.0,
+                require_gpu_idle=True,
+                require_gpu_clock_stable=True,
+                lock_path=lock_ok,
+                meminfo_path=mem_ok,
+                psi_path=psi_ok,
+                skip_proc_scan=True,
+                gpu_probe=lambda: (2.0, []),
+                clock_probe=lambda: {"stable": False, "status": "UNSTABLE_EXTERNAL_CLOCK_CLAMP", "reasons": ["P0_HIDDEN_LGC_CLAMP"]},
+            ),
+        )
+        rep_clk, held_clk = evaluate_host_resources(
+            min_mem_gib=12.0,
+            require_gpu_idle=True,
+            require_gpu_clock_stable=True,
+            lock_path=lock_ok,
+            meminfo_path=mem_ok,
+            psi_path=psi_ok,
+            skip_proc_scan=True,
+            gpu_probe=lambda: (2.0, []),
+            clock_probe=lambda: {"stable": True, "status": "STABLE_IDLE", "reasons": ["GPU_IDLE_STATE"]},
+            hold_lock=False,
+        )
+        _require(
+            rep_clk["passed"] is True
+            and held_clk is None
+            and rep_clk["require_gpu_clock_stable"] is True
+            and rep_clk["gpu_clock_stability"]["status"] == "STABLE_IDLE",
+            "SELF_TEST_FAILED",
+            "clock-stable check failed",
+        )
 
         _, lock_fd = evaluate_host_resources(
             min_mem_gib=12.0,
@@ -816,7 +920,7 @@ def run_self_test() -> dict[str, Any]:
     return {
         "schema": SCHEMA_SELF_TEST,
         "passed": True,
-        "negative_controls_passed": 10,
+        "negative_controls_passed": 12,
         "exec_env_exported": True,
         "r4_parity": True,
         "r4_canonical_sha256": next(iter(r4_hashes)),
@@ -868,6 +972,19 @@ def _build_parser() -> _GuardArgumentParser:
     )
     parser.add_argument("--min-mem-gib", type=float, default=DEFAULT_MIN_MEM_GIB, help="Minimum /proc/meminfo MemAvailable in GiB (default: 12.0).")
     parser.add_argument("--require-gpu-idle", action="store_true", help="Verify nvidia-smi memory.used < --max-gpu-mib and 0 compute apps.")
+    parser.add_argument(
+        "--require-gpu-clock-stable",
+        action="store_true",
+        help="Verify strictly read-only NVML clock/P-state/throttle regime stability (requires --require-gpu-idle).",
+    )
+    parser.add_argument("--gpu-index", type=int, default=0, help="Target GPU index for --require-gpu-clock-stable (default: 0).")
+    parser.add_argument("--gpu-uuid", type=str, default=None, help="Optional GPU UUID for identity pinning and Xid-79 fallback.")
+    parser.add_argument(
+        "--settle-seconds",
+        type=float,
+        default=DEFAULT_SETTLE_S,
+        help="Pre/post settle duration in seconds for --require-gpu-clock-stable (default: 0.3, max: 10.0).",
+    )
     parser.add_argument("--max-gpu-mib", type=float, default=DEFAULT_MAX_GPU_MIB, help="Maximum allowed GPU memory.used MiB when --require-gpu-idle.")
     parser.add_argument("--max-psi-avg10", type=float, default=DEFAULT_MAX_PSI_AVG10, help="Maximum /proc/pressure/memory some avg10 %% (default: 25.0).")
     parser.add_argument("--wait-seconds", type=int, default=DEFAULT_WAIT_SECONDS, help="Seconds to wait for lockfile (default: 0 fail-closed).")
@@ -941,6 +1058,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             rep, held_fd = evaluate_host_resources(
                 min_mem_gib=args.min_mem_gib,
                 require_gpu_idle=args.require_gpu_idle,
+                require_gpu_clock_stable=args.require_gpu_clock_stable,
+                gpu_index=args.gpu_index,
+                gpu_uuid=args.gpu_uuid,
+                settle_seconds=args.settle_seconds,
                 max_gpu_mib=args.max_gpu_mib,
                 max_psi_avg10=args.max_psi_avg10,
                 lock_path=args.lock_file,
@@ -972,6 +1093,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         rep, _ = evaluate_host_resources(
             min_mem_gib=args.min_mem_gib,
             require_gpu_idle=args.require_gpu_idle,
+            require_gpu_clock_stable=args.require_gpu_clock_stable,
+            gpu_index=args.gpu_index,
+            gpu_uuid=args.gpu_uuid,
+            settle_seconds=args.settle_seconds,
             max_gpu_mib=args.max_gpu_mib,
             max_psi_avg10=args.max_psi_avg10,
             lock_path=args.lock_file,

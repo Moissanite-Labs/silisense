@@ -22,6 +22,7 @@ from silisense.nvml_profiler import (
     NvmlProfilerError,
     NvmlSample,
     run_nvml_profiler_selftest,
+    summarize_nvml_clock_samples,
     summarize_nvml_samples,
     validate_nvml_energy_report,
 )
@@ -174,6 +175,46 @@ class TestNvmlProfilerR5(unittest.TestCase):
         r2 = run_nvml_profiler_selftest()
         self.assertTrue(r1["passed"])
         self.assertEqual(r1, r2)
+
+    def test_06_extended_telemetry_opt_in_and_base_hash_stability(self) -> None:
+        class _ExtendedStubBackend(_StubBackend):
+            def __init__(self, ext_samples: list[NvmlSample]) -> None:
+                super().__init__([(s.power_w, s.temp_c, s.sm_clock_mhz) for s in ext_samples])
+                self._ext_samples = ext_samples
+                self._ext_idx = 0
+
+            def read_extended_sample(self) -> NvmlSample:
+                row = self._ext_samples[min(self._ext_idx, len(self._ext_samples) - 1)]
+                self._ext_idx += 1
+                self._idx += 1
+                return row
+
+        ext_rows = [
+            NvmlSample(0.0, 60.0, 65, sm_clock_mhz=1800, pstate=0, graphics_clock_mhz=1800, mem_clock_mhz=6001, max_sm_clock_mhz=2100, max_graphics_clock_mhz=2100, throttle_reasons_mask=0),
+            NvmlSample(0.5, 60.0, 67, sm_clock_mhz=1815, pstate=0, graphics_clock_mhz=1815, mem_clock_mhz=6001, max_sm_clock_mhz=2100, max_graphics_clock_mhz=2100, throttle_reasons_mask=0),
+            NvmlSample(1.0, 60.0, 66, sm_clock_mhz=1815, pstate=0, graphics_clock_mhz=1815, mem_clock_mhz=6001, max_sm_clock_mhz=2100, max_graphics_clock_mhz=2100, throttle_reasons_mask=0),
+        ]
+        # Default NvmlEnergyProfiler preserves base summarize_nvml_samples digest unchanged
+        base_rep = summarize_nvml_samples(ext_rows, total_tokens=120, raw_e0_mj=500_000, raw_e1_mj=560_000)
+        validate_nvml_energy_report(base_rep)
+
+        clk = _StubClock([0.0, 0.0, 0.5, 1.0, 1.0])
+        ext_backend = _ExtendedStubBackend(ext_rows)
+        with NvmlEnergyProfiler(
+            gpu_index=0,
+            interval_s=0.01,
+            backend=ext_backend,
+            clock_fn=clk,
+            background_poll=False,
+            extended_telemetry=True,
+        ) as mon:
+            mon.sample_once()
+        self.assertTrue(ext_backend.closed)
+        clk_rep = mon.summary(total_tokens=120)
+        validate_nvml_energy_report(clk_rep)
+        self.assertEqual(clk_rep["benchmark_clock_regime"], "NOMINAL_UNCLAMPED")
+        self.assertEqual(clk_rep["pstate_min"], 0)
+        self.assertEqual(clk_rep["summary_sha256"], summarize_nvml_clock_samples(ext_rows, total_tokens=120, wall_s=1.0, raw_e0_mj=500_000, raw_e1_mj=560_000)["summary_sha256"])
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Mapping, Sequence
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import math
@@ -50,9 +50,74 @@ REQUIRED_NVML_ENERGY_FIELDS: tuple[str, ...] = (
     "peak_temp_c",
 )
 
-_NVML_TEMPERATURE_GPU = 0
+NVML_TEMPERATURE_GPU = 0
+_NVML_TEMPERATURE_GPU = NVML_TEMPERATURE_GPU
+NVML_CLOCK_GRAPHICS = 0
 _NVML_CLOCK_SM = 1
+NVML_CLOCK_SM = _NVML_CLOCK_SM
+NVML_CLOCK_MEM = 2
 _MAX_SAMPLES_DEFAULT = 2_000_000
+UINT64_LIMIT = 1 << 64
+NVML_ERROR_INSUFFICIENT_SIZE = 7
+
+THROTTLE_GPU_IDLE = 0x0000000000000001
+THROTTLE_APPLICATIONS_CLOCKS_SETTING = 0x0000000000000002
+THROTTLE_SW_POWER_CAP = 0x0000000000000004
+THROTTLE_HW_SLOWDOWN = 0x0000000000000008
+THROTTLE_SYNC_BOOST = 0x0000000000000010
+THROTTLE_SW_THERMAL_SLOWDOWN = 0x0000000000000020
+THROTTLE_HW_THERMAL_SLOWDOWN = 0x0000000000000040
+THROTTLE_HW_POWER_BRAKE_SLOWDOWN = 0x0000000000000080
+THROTTLE_DISPLAY_CLOCK_SETTING = 0x0000000000000100
+THROTTLE_BOARD_LIMIT = 0x0000000000000200
+THROTTLE_RELIABILITY = 0x0000000000000400
+
+NVML_THROTTLE_REASON_FLAGS: tuple[tuple[int, str], ...] = (
+    (THROTTLE_GPU_IDLE, "GPU_IDLE"),
+    (THROTTLE_APPLICATIONS_CLOCKS_SETTING, "APPLICATIONS_CLOCKS_SETTING"),
+    (THROTTLE_SW_POWER_CAP, "SW_POWER_CAP"),
+    (THROTTLE_HW_SLOWDOWN, "HW_SLOWDOWN"),
+    (THROTTLE_SYNC_BOOST, "SYNC_BOOST"),
+    (THROTTLE_SW_THERMAL_SLOWDOWN, "SW_THERMAL_SLOWDOWN"),
+    (THROTTLE_HW_THERMAL_SLOWDOWN, "HW_THERMAL_SLOWDOWN"),
+    (THROTTLE_HW_POWER_BRAKE_SLOWDOWN, "HW_POWER_BRAKE_SLOWDOWN"),
+    (THROTTLE_DISPLAY_CLOCK_SETTING, "DISPLAY_CLOCK_SETTING"),
+    (THROTTLE_BOARD_LIMIT, "BOARD_LIMIT"),
+    (THROTTLE_RELIABILITY, "RELIABILITY"),
+)
+
+THROTTLE_KNOWN_MASK = (
+    THROTTLE_GPU_IDLE
+    | THROTTLE_APPLICATIONS_CLOCKS_SETTING
+    | THROTTLE_SW_POWER_CAP
+    | THROTTLE_HW_SLOWDOWN
+    | THROTTLE_SYNC_BOOST
+    | THROTTLE_SW_THERMAL_SLOWDOWN
+    | THROTTLE_HW_THERMAL_SLOWDOWN
+    | THROTTLE_HW_POWER_BRAKE_SLOWDOWN
+    | THROTTLE_DISPLAY_CLOCK_SETTING
+    | THROTTLE_BOARD_LIMIT
+    | THROTTLE_RELIABILITY
+)
+THROTTLE_THERMAL_MASK = (
+    THROTTLE_HW_SLOWDOWN
+    | THROTTLE_SW_THERMAL_SLOWDOWN
+    | THROTTLE_HW_THERMAL_SLOWDOWN
+)
+THROTTLE_POWER_MASK = THROTTLE_SW_POWER_CAP | THROTTLE_HW_POWER_BRAKE_SLOWDOWN
+THROTTLE_ACTIVE_COMPUTE_MASK = (
+    THROTTLE_APPLICATIONS_CLOCKS_SETTING
+    | THROTTLE_SW_POWER_CAP
+    | THROTTLE_HW_SLOWDOWN
+    | THROTTLE_SYNC_BOOST
+    | THROTTLE_SW_THERMAL_SLOWDOWN
+    | THROTTLE_HW_THERMAL_SLOWDOWN
+    | THROTTLE_HW_POWER_BRAKE_SLOWDOWN
+    | THROTTLE_DISPLAY_CLOCK_SETTING
+    | THROTTLE_BOARD_LIMIT
+    | THROTTLE_RELIABILITY
+)
+THROTTLE_NON_IDLE_MASK = (UINT64_LIMIT - 1) & ~THROTTLE_GPU_IDLE
 
 
 class NvmlProfilerError(SiliSenseValueError):
@@ -78,7 +143,13 @@ def _require_nvml(
         raise NvmlProfilerError(code, message, exit_code=exit_code)
 
 
-def _require_nonbool_int(val: Any, name: str, *, minimum: int = 0) -> int:
+def _require_nonbool_int(
+    val: Any,
+    name: str,
+    *,
+    minimum: int = 0,
+    maximum: int | None = None,
+) -> int:
     _require_nvml(
         type(val) is int,
         "ERR_NVML_INVALID_ARG",
@@ -91,6 +162,13 @@ def _require_nonbool_int(val: Any, name: str, *, minimum: int = 0) -> int:
         f"{name} must be >= {minimum}, got {val}",
         exit_code=HardwareExitCode.PREFLIGHT_FAIL,
     )
+    if maximum is not None:
+        _require_nvml(
+            val <= maximum,
+            "ERR_NVML_OUT_OF_RANGE",
+            f"{name} must be <= {maximum}, got {val}",
+            exit_code=HardwareExitCode.PREFLIGHT_FAIL,
+        )
     return val
 
 
@@ -145,20 +223,102 @@ def canonical_nvml_sha256(payload: Mapping[str, Any], *, exclude_key: str = "sum
     return hashlib.sha256(raw).hexdigest()
 
 
+def decode_throttle_reasons(mask: int) -> tuple[str, ...]:
+    """Decode 64-bit NVML `CurrentClocksThrottleReasons` mask losslessly."""
+    val = _require_nonbool_int(mask, "throttle_reasons_mask", minimum=0, maximum=UINT64_LIMIT - 1)
+    names: list[str] = []
+    for bit_mask, label in NVML_THROTTLE_REASON_FLAGS:
+        if (val & bit_mask) != 0:
+            names.append(label)
+    unknown = val & ~THROTTLE_KNOWN_MASK
+    if unknown != 0:
+        for bit_idx in range(64):
+            bit = 1 << bit_idx
+            if (unknown & bit) != 0:
+                names.append(f"UNKNOWN_BIT_{bit_idx}_0x{bit:x}")
+    return tuple(names)
+
+
 @dataclass(frozen=True)
 class NvmlSample:
-    """Single validated GPU power/thermal/clock sample."""
+    """Single validated GPU power, thermal, clock, P-state, and throttle sample."""
 
     timestamp_s: float
     power_w: float
     temp_c: int
     sm_clock_mhz: int = 0
+    pstate: int = -1
+    graphics_clock_mhz: int = 0
+    mem_clock_mhz: int = 0
+    max_sm_clock_mhz: int = 0
+    throttle_reasons_mask: int = 0
+    max_graphics_clock_mhz: int = 0
+    telemetry_complete: bool = True
+    missing_fields: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _require_finite_float(self.timestamp_s, "timestamp_s", allow_zero=True)
         _require_finite_float(self.power_w, "power_w", allow_zero=True)
         _require_nonbool_int(self.temp_c, "temp_c", minimum=0)
         _require_nonbool_int(self.sm_clock_mhz, "sm_clock_mhz", minimum=0)
+        _require_nonbool_int(self.pstate, "pstate", minimum=-1, maximum=15)
+        _require_nonbool_int(self.graphics_clock_mhz, "graphics_clock_mhz", minimum=0)
+        _require_nonbool_int(self.mem_clock_mhz, "mem_clock_mhz", minimum=0)
+        _require_nonbool_int(self.max_sm_clock_mhz, "max_sm_clock_mhz", minimum=0)
+        _require_nonbool_int(
+            self.throttle_reasons_mask,
+            "throttle_reasons_mask",
+            minimum=0,
+            maximum=UINT64_LIMIT - 1,
+        )
+        _require_nonbool_int(self.max_graphics_clock_mhz, "max_graphics_clock_mhz", minimum=0)
+        _require_nvml(
+            type(self.telemetry_complete) is bool,
+            "ERR_NVML_INVALID_ARG",
+            "telemetry_complete must be bool",
+            exit_code=HardwareExitCode.PREFLIGHT_FAIL,
+        )
+        _require_nvml(
+            isinstance(self.missing_fields, tuple)
+            and all(type(fld) is str and bool(fld.strip()) for fld in self.missing_fields),
+            "ERR_NVML_INVALID_ARG",
+            "missing_fields must be tuple of non-empty strings",
+            exit_code=HardwareExitCode.PREFLIGHT_FAIL,
+        )
+        _require_nvml(
+            not (self.telemetry_complete and len(self.missing_fields) > 0),
+            "ERR_NVML_INVALID_ARG",
+            "telemetry_complete cannot be True when missing_fields is non-empty",
+            exit_code=HardwareExitCode.PREFLIGHT_FAIL,
+        )
+
+    @property
+    def effective_clock_mhz(self) -> int:
+        if self.sm_clock_mhz > 0 and self.graphics_clock_mhz > 0:
+            return min(self.sm_clock_mhz, self.graphics_clock_mhz)
+        return self.sm_clock_mhz if self.sm_clock_mhz > 0 else self.graphics_clock_mhz
+
+    @property
+    def throttle_reasons_names(self) -> tuple[str, ...]:
+        return decode_throttle_reasons(self.throttle_reasons_mask)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "timestamp_s": round(float(self.timestamp_s), 6),
+            "power_w": round(float(self.power_w), 4),
+            "temp_c": self.temp_c,
+            "sm_clock_mhz": self.sm_clock_mhz,
+            "pstate": self.pstate,
+            "graphics_clock_mhz": self.graphics_clock_mhz,
+            "mem_clock_mhz": self.mem_clock_mhz,
+            "max_sm_clock_mhz": self.max_sm_clock_mhz,
+            "max_graphics_clock_mhz": self.max_graphics_clock_mhz,
+            "throttle_reasons_mask": self.throttle_reasons_mask,
+            "throttle_reasons_hex": f"0x{self.throttle_reasons_mask:016x}",
+            "throttle_reasons_names": list(self.throttle_reasons_names),
+            "telemetry_complete": self.telemetry_complete,
+            "missing_fields": list(self.missing_fields),
+        }
 
 
 class NvmlBackend(Protocol):
@@ -170,21 +330,85 @@ class NvmlBackend(Protocol):
     def close_device(self) -> None: ...
 
 
+class NvmlExtendedBackend(NvmlBackend, Protocol):
+    """Opt-in extended read-only NVML backend exposing clock domains, P-states, and throttles."""
+
+    def read_extended_sample(self) -> NvmlSample: ...
+
+
+class _NvmlPciInfoV3(ctypes.Structure):
+    _fields_ = [
+        ("busIdLegacy", ctypes.c_char * 16),
+        ("domain", ctypes.c_uint),
+        ("bus", ctypes.c_uint),
+        ("device", ctypes.c_uint),
+        ("pciDeviceId", ctypes.c_uint),
+        ("pciSubSystemId", ctypes.c_uint),
+        ("busId", ctypes.c_char * 32),
+    ]
+
+
+class _NvmlProcessInfoV2(ctypes.Structure):
+    _fields_ = [
+        ("pid", ctypes.c_uint),
+        ("usedGpuMemory", ctypes.c_ulonglong),
+        ("gpuInstanceId", ctypes.c_uint),
+        ("computeInstanceId", ctypes.c_uint),
+    ]
+
+
 class CtypesNvmlBackend:
-    """Fail-closed ctypes binding to `libnvidia-ml.so.1`."""
+    """Strictly read-only ctypes binding to `libnvidia-ml.so.1` (zero mutation symbols)."""
+
+    _error_cls: type[SiliSenseValueError] = NvmlProfilerError
 
     def __init__(self, library_name: str = "libnvidia-ml.so.1") -> None:
-        self._library_name = library_name
+        self._library_name = str(library_name)
         self._lib: Any = None
         self._dev: ctypes.c_void_p | None = None
+        self._gpu_index: int = 0
         self._initialized = False
 
-    def open_device(self, gpu_index: int) -> None:
-        idx = _require_nonbool_int(gpu_index, "gpu_index", minimum=0)
+    @classmethod
+    def _raise_err(
+        cls,
+        code: str,
+        message: str,
+        *,
+        exit_code: HardwareExitCode = HardwareExitCode.INFRA_ERROR,
+    ) -> Any:
+        raise cls._error_cls(code, message, exit_code=exit_code)
+
+    @classmethod
+    def _require_backend(
+        cls,
+        condition: bool,
+        code: str,
+        message: str,
+        *,
+        exit_code: HardwareExitCode = HardwareExitCode.INFRA_ERROR,
+    ) -> None:
+        if not condition:
+            cls._raise_err(code, message, exit_code=exit_code)
+
+    @staticmethod
+    def _shutdown_quietly(lib: Any) -> None:
+        try:
+            lib.nvmlShutdown()
+        except Exception:
+            pass
+
+    def _load_and_init_lib(self) -> Any:
+        if self._initialized:
+            self.close_device()
         try:
             lib = ctypes.CDLL(self._library_name)
         except OSError as exc:
-            raise NvmlProfilerError("ERR_NVML_LIBRARY_LOAD", f"Cannot load {self._library_name}: {exc}") from exc
+            raise self._error_cls(
+                "ERR_NVML_LIBRARY_LOAD",
+                f"Cannot load {self._library_name}: {exc}",
+                exit_code=HardwareExitCode.INFRA_ERROR,
+            ) from exc
 
         try:
             lib.nvmlInit_v2.argtypes = []
@@ -202,43 +426,188 @@ class CtypesNvmlBackend:
             lib.nvmlDeviceGetTotalEnergyConsumption.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulonglong)]
             lib.nvmlDeviceGetTotalEnergyConsumption.restype = ctypes.c_int
         except AttributeError as exc:
-            raise NvmlProfilerError("ERR_NVML_SYMBOL_MISSING", f"Missing NVML symbol: {exc}") from exc
+            raise self._error_cls(
+                "ERR_NVML_SYMBOL_MISSING",
+                f"Missing NVML symbol: {exc}",
+                exit_code=HardwareExitCode.INFRA_ERROR,
+            ) from exc
+
+        char_ptr = ctypes.POINTER(ctypes.c_char)
+        for fn_name, argtypes in (
+            ("nvmlDeviceGetPerformanceState", [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]),
+            ("nvmlDeviceGetMaxClockInfo", [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_uint)]),
+            ("nvmlDeviceGetCurrentClocksThrottleReasons", [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulonglong)]),
+            ("nvmlDeviceGetUUID", [ctypes.c_void_p, char_ptr, ctypes.c_uint]),
+            ("nvmlDeviceGetName", [ctypes.c_void_p, char_ptr, ctypes.c_uint]),
+            ("nvmlDeviceGetPciInfo_v3", [ctypes.c_void_p, ctypes.POINTER(_NvmlPciInfoV3)]),
+            ("nvmlDeviceGetHandleByPciBusId_v2", [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]),
+            ("nvmlDeviceGetIndex", [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]),
+            (
+                "nvmlDeviceGetComputeRunningProcesses_v2",
+                [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(_NvmlProcessInfoV2)],
+            ),
+        ):
+            fn = getattr(lib, fn_name, None)
+            if fn is not None:
+                fn.argtypes = argtypes
+                fn.restype = ctypes.c_int
 
         rc_init = int(lib.nvmlInit_v2())
-        _require_nvml(rc_init == 0, "ERR_NVML_INIT_FAILED", f"nvmlInit_v2 returned rc={rc_init}")
+        self._require_backend(rc_init == 0, "ERR_NVML_INIT_FAILED", f"nvmlInit_v2 returned rc={rc_init}")
+        return lib
 
+    def open_device(self, gpu_index: int) -> None:
+        self._require_backend(
+            type(gpu_index) is int and gpu_index >= 0,
+            "ERR_NVML_INVALID_ARG",
+            f"gpu_index must be non-negative strict int, got {gpu_index!r}",
+            exit_code=HardwareExitCode.PREFLIGHT_FAIL,
+        )
+        lib = self._load_and_init_lib()
         dev = ctypes.c_void_p()
-        rc_handle = int(lib.nvmlDeviceGetHandleByIndex_v2(ctypes.c_uint(idx), ctypes.byref(dev)))
+        rc_handle = int(lib.nvmlDeviceGetHandleByIndex_v2(ctypes.c_uint(gpu_index), ctypes.byref(dev)))
         if rc_handle != 0:
-            try:
-                lib.nvmlShutdown()
-            except Exception:
-                pass
-            raise NvmlProfilerError(
+            self._shutdown_quietly(lib)
+            self._raise_err(
                 "ERR_NVML_HANDLE_FAILED",
-                f"nvmlDeviceGetHandleByIndex_v2({idx}) returned rc={rc_handle}",
+                f"nvmlDeviceGetHandleByIndex_v2({gpu_index}) returned rc={rc_handle}",
             )
 
         self._lib = lib
         self._dev = dev
+        self._gpu_index = gpu_index
         self._initialized = True
 
-    def read_sample(self) -> tuple[float, int, int]:
-        _require_nvml(
+    def open_device_by_pci_bus_id(self, pci_bus_id: str) -> None:
+        self._require_backend(
+            type(pci_bus_id) is str and bool(pci_bus_id.strip()),
+            "ERR_NVML_INVALID_ARG",
+            f"invalid PCI bus ID: {pci_bus_id!r}",
+            exit_code=HardwareExitCode.PREFLIGHT_FAIL,
+        )
+        lib = self._load_and_init_lib()
+        fn = getattr(lib, "nvmlDeviceGetHandleByPciBusId_v2", None)
+        if fn is None:
+            self._shutdown_quietly(lib)
+            self._raise_err(
+                "ERR_NVML_SYMBOL_MISSING",
+                "Missing read-only symbol nvmlDeviceGetHandleByPciBusId_v2",
+            )
+        dev = ctypes.c_void_p()
+        rc_handle = int(fn(pci_bus_id.encode("ascii"), ctypes.byref(dev)))
+        if rc_handle != 0:
+            self._shutdown_quietly(lib)
+            self._raise_err(
+                "ERR_NVML_HANDLE_FAILED",
+                f"nvmlDeviceGetHandleByPciBusId_v2({pci_bus_id}) returned rc={rc_handle}",
+            )
+        idx = 0
+        fn_idx = getattr(lib, "nvmlDeviceGetIndex", None)
+        if fn_idx is not None:
+            c_idx = ctypes.c_uint(0)
+            if int(fn_idx(dev, ctypes.byref(c_idx))) == 0:
+                idx = int(c_idx.value)
+        self._lib = lib
+        self._dev = dev
+        self._gpu_index = idx
+        self._initialized = True
+
+    def _require_open(self) -> None:
+        self._require_backend(
             self._initialized and self._lib is not None and self._dev is not None,
             "ERR_NVML_NOT_OPEN",
             "NVML device is not open",
         )
+
+    def read_sample(self) -> tuple[float, int, int]:
+        self._require_open()
         mw = ctypes.c_uint(0)
         temp = ctypes.c_uint(0)
         clk = ctypes.c_uint(0)
         rc_p = int(self._lib.nvmlDeviceGetPowerUsage(self._dev, ctypes.byref(mw)))
-        _require_nvml(rc_p == 0, "ERR_NVML_POWER_READ_FAILED", f"nvmlDeviceGetPowerUsage returned rc={rc_p}")
+        self._require_backend(rc_p == 0, "ERR_NVML_POWER_READ_FAILED", f"nvmlDeviceGetPowerUsage returned rc={rc_p}")
         rc_t = int(self._lib.nvmlDeviceGetTemperature(self._dev, _NVML_TEMPERATURE_GPU, ctypes.byref(temp)))
-        _require_nvml(rc_t == 0, "ERR_NVML_TEMP_READ_FAILED", f"nvmlDeviceGetTemperature returned rc={rc_t}")
+        self._require_backend(rc_t == 0, "ERR_NVML_TEMP_READ_FAILED", f"nvmlDeviceGetTemperature returned rc={rc_t}")
         rc_c = int(self._lib.nvmlDeviceGetClockInfo(self._dev, _NVML_CLOCK_SM, ctypes.byref(clk)))
         sm_mhz = int(clk.value) if rc_c == 0 else 0
         return float(mw.value) / 1000.0, int(temp.value), sm_mhz
+
+    def read_extended_sample(self, *, timestamp_s: float | None = None) -> NvmlSample:
+        self._require_open()
+        mw = ctypes.c_uint(0)
+        temp = ctypes.c_uint(0)
+        rc_p = int(self._lib.nvmlDeviceGetPowerUsage(self._dev, ctypes.byref(mw)))
+        self._require_backend(rc_p == 0, "ERR_NVML_POWER_READ_FAILED", f"nvmlDeviceGetPowerUsage returned rc={rc_p}")
+        rc_t = int(self._lib.nvmlDeviceGetTemperature(self._dev, _NVML_TEMPERATURE_GPU, ctypes.byref(temp)))
+        self._require_backend(rc_t == 0, "ERR_NVML_TEMP_READ_FAILED", f"nvmlDeviceGetTemperature returned rc={rc_t}")
+
+        clk_gr = ctypes.c_uint(0)
+        clk_sm = ctypes.c_uint(0)
+        clk_mem = ctypes.c_uint(0)
+        max_sm = ctypes.c_uint(0)
+        max_gr = ctypes.c_uint(0)
+        pstate = ctypes.c_int(-1)
+        throttle_mask = ctypes.c_ulonglong(0)
+
+        rc_cg = int(self._lib.nvmlDeviceGetClockInfo(self._dev, NVML_CLOCK_GRAPHICS, ctypes.byref(clk_gr)))
+        rc_cs = int(self._lib.nvmlDeviceGetClockInfo(self._dev, _NVML_CLOCK_SM, ctypes.byref(clk_sm)))
+        rc_cm = int(self._lib.nvmlDeviceGetClockInfo(self._dev, NVML_CLOCK_MEM, ctypes.byref(clk_mem)))
+
+        rc_ms = 1
+        rc_mg = 1
+        if hasattr(self._lib, "nvmlDeviceGetMaxClockInfo"):
+            rc_ms = int(self._lib.nvmlDeviceGetMaxClockInfo(self._dev, _NVML_CLOCK_SM, ctypes.byref(max_sm)))
+            rc_mg = int(self._lib.nvmlDeviceGetMaxClockInfo(self._dev, NVML_CLOCK_GRAPHICS, ctypes.byref(max_gr)))
+        rc_ps = 1
+        if hasattr(self._lib, "nvmlDeviceGetPerformanceState"):
+            rc_ps = int(self._lib.nvmlDeviceGetPerformanceState(self._dev, ctypes.byref(pstate)))
+        rc_tr = 1
+        if hasattr(self._lib, "nvmlDeviceGetCurrentClocksThrottleReasons"):
+            rc_tr = int(self._lib.nvmlDeviceGetCurrentClocksThrottleReasons(self._dev, ctypes.byref(throttle_mask)))
+
+        missing: list[str] = []
+        sm_val = int(clk_sm.value) if rc_cs == 0 else 0
+        if rc_cs != 0 or sm_val <= 0:
+            missing.append("sm_clock_mhz")
+            sm_val = 0
+        gr_val = int(clk_gr.value) if rc_cg == 0 else 0
+        if rc_cg != 0 or gr_val <= 0:
+            missing.append("graphics_clock_mhz")
+            gr_val = 0
+        mem_val = int(clk_mem.value) if rc_cm == 0 else 0
+        if rc_cm != 0 or mem_val <= 0:
+            missing.append("mem_clock_mhz")
+            mem_val = 0
+        max_sm_val = int(max_sm.value) if rc_ms == 0 else 0
+        if rc_ms != 0 or max_sm_val <= 0:
+            missing.append("max_sm_clock_mhz")
+            max_sm_val = 0
+        max_gr_val = int(max_gr.value) if rc_mg == 0 else 0
+        if rc_mg != 0 or max_gr_val <= 0:
+            missing.append("max_graphics_clock_mhz")
+            max_gr_val = 0
+        pstate_val = int(pstate.value) if rc_ps == 0 else -1
+        if rc_ps != 0 or pstate_val < 0:
+            missing.append("pstate")
+            pstate_val = -1
+        if rc_tr != 0:
+            missing.append("throttle_reasons_mask")
+
+        ts = float(time.perf_counter()) if timestamp_s is None else timestamp_s
+        return NvmlSample(
+            timestamp_s=ts,
+            power_w=float(mw.value) / 1000.0,
+            temp_c=int(temp.value),
+            sm_clock_mhz=sm_val,
+            pstate=pstate_val,
+            graphics_clock_mhz=gr_val,
+            mem_clock_mhz=mem_val,
+            max_sm_clock_mhz=max_sm_val,
+            throttle_reasons_mask=int(throttle_mask.value) if rc_tr == 0 else 0,
+            max_graphics_clock_mhz=max_gr_val,
+            telemetry_complete=(len(missing) == 0),
+            missing_fields=tuple(missing),
+        )
 
     def read_total_energy_mj(self) -> int | None:
         if not self._initialized or self._lib is None or self._dev is None:
@@ -257,6 +626,7 @@ class CtypesNvmlBackend:
                 self._initialized = False
                 self._dev = None
                 self._lib = None
+                self._gpu_index = 0
 
 
 def summarize_nvml_samples(
@@ -452,6 +822,30 @@ def validate_nvml_energy_report(
     return report
 
 
+def summarize_nvml_clock_samples(
+    samples: Sequence[NvmlSample],
+    *,
+    total_tokens: int,
+    wall_s: float | None = None,
+    raw_e0_mj: int | None = None,
+    raw_e1_mj: int | None = None,
+    max_temp_c: float | None = None,
+    require_positive_temp: bool = True,
+) -> dict[str, Any]:
+    """Summarize energy, P-state, graphics/mem/max-SM clocks, and 64-bit throttle regime."""
+    from silisense.clock_regime_telemetry import summarize_nvml_clock_samples as _summarize_clock
+
+    return _summarize_clock(
+        samples,
+        total_tokens=total_tokens,
+        wall_s=wall_s,
+        raw_e0_mj=raw_e0_mj,
+        raw_e1_mj=raw_e1_mj,
+        max_temp_c=max_temp_c,
+        require_positive_temp=require_positive_temp,
+    )
+
+
 class NvmlEnergyProfiler:
     """100 Hz NVML trapezoidal energy & thermal sampler with fail-closed invariants."""
 
@@ -466,11 +860,13 @@ class NvmlEnergyProfiler:
         max_temp_c: float | None = None,
         background_poll: bool = True,
         max_samples: int = _MAX_SAMPLES_DEFAULT,
+        extended_telemetry: bool = False,
     ) -> None:
         self.gpu_index = _require_nonbool_int(gpu_index, "gpu_index", minimum=0)
         self.interval_s = _require_finite_float(interval_s, "interval_s", allow_zero=False, max_val=10.0)
         _require_nvml(type(fail_closed) is bool, "ERR_NVML_INVALID_ARG", "fail_closed must be bool")
         _require_nvml(type(background_poll) is bool, "ERR_NVML_INVALID_ARG", "background_poll must be bool")
+        _require_nvml(type(extended_telemetry) is bool, "ERR_NVML_INVALID_ARG", "extended_telemetry must be bool")
         self._max_samples = _require_nonbool_int(max_samples, "max_samples", minimum=2)
         self.max_temp_c = (
             _require_finite_float(max_temp_c, "max_temp_c", allow_zero=False)
@@ -481,6 +877,7 @@ class NvmlEnergyProfiler:
         self._clock_fn = clock_fn
         self._fail_closed = fail_closed
         self._background_poll = background_poll
+        self._extended_telemetry = extended_telemetry
 
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -527,21 +924,7 @@ class NvmlEnergyProfiler:
                 raise NvmlProfilerError(self.err_code, self.err_msg) from exc
         return self
 
-    def record_sample(
-        self,
-        *,
-        timestamp_s: float,
-        power_w: float,
-        temp_c: int,
-        sm_clock_mhz: int = 0,
-    ) -> NvmlSample:
-        """Append a validated manual/synthetic sample (thread-safe)."""
-        sample = NvmlSample(
-            timestamp_s=timestamp_s,
-            power_w=power_w,
-            temp_c=temp_c,
-            sm_clock_mhz=sm_clock_mhz,
-        )
+    def _append_sample(self, sample: NvmlSample) -> NvmlSample:
         with self._lock:
             _require_nvml(
                 len(self._samples) < self._max_samples,
@@ -558,10 +941,52 @@ class NvmlEnergyProfiler:
             self._samples.append(sample)
         return sample
 
+    def record_sample(
+        self,
+        *,
+        timestamp_s: float,
+        power_w: float,
+        temp_c: int,
+        sm_clock_mhz: int = 0,
+        pstate: int = -1,
+        graphics_clock_mhz: int = 0,
+        mem_clock_mhz: int = 0,
+        max_sm_clock_mhz: int = 0,
+        throttle_reasons_mask: int = 0,
+        max_graphics_clock_mhz: int = 0,
+        telemetry_complete: bool = True,
+        missing_fields: tuple[str, ...] = (),
+    ) -> NvmlSample:
+        """Append a validated manual/synthetic sample (thread-safe)."""
+        sample = NvmlSample(
+            timestamp_s=timestamp_s,
+            power_w=power_w,
+            temp_c=temp_c,
+            sm_clock_mhz=sm_clock_mhz,
+            pstate=pstate,
+            graphics_clock_mhz=graphics_clock_mhz,
+            mem_clock_mhz=mem_clock_mhz,
+            max_sm_clock_mhz=max_sm_clock_mhz,
+            throttle_reasons_mask=throttle_reasons_mask,
+            max_graphics_clock_mhz=max_graphics_clock_mhz,
+            telemetry_complete=telemetry_complete,
+            missing_fields=missing_fields,
+        )
+        return self._append_sample(sample)
+
     def sample_once(self) -> NvmlSample | None:
         if not self.nvml_ok:
             return None
         try:
+            if self._extended_telemetry and hasattr(self._backend, "read_extended_sample"):
+                ext = self._backend.read_extended_sample()  # type: ignore[attr-defined]
+                _require_nvml(
+                    isinstance(ext, NvmlSample),
+                    "ERR_NVML_SAMPLE_TYPE",
+                    f"read_extended_sample must return NvmlSample, got {type(ext).__name__}",
+                )
+                ts = float(self._clock_fn())
+                return self._append_sample(replace(ext, timestamp_s=ts))
             power_w, temp_c, sm_mhz = self._backend.read_sample()
             ts = float(self._clock_fn())
             return self.record_sample(
@@ -570,11 +995,13 @@ class NvmlEnergyProfiler:
                 temp_c=temp_c,
                 sm_clock_mhz=sm_mhz,
             )
-        except NvmlProfilerError as exc:
+        except SiliSenseValueError as exc:
             self.err_code = exc.code
             self.err_msg = exc.message
             if self._fail_closed:
-                raise
+                if isinstance(exc, NvmlProfilerError):
+                    raise
+                raise NvmlProfilerError(exc.code, exc.message, exit_code=exc.exit_code) from exc
             return None
 
     def _loop(self) -> None:
@@ -611,9 +1038,11 @@ class NvmlEnergyProfiler:
         *,
         fail_closed: bool | None = None,
         require_positive_temp: bool = True,
+        include_clock_regime: bool | None = None,
     ) -> dict[str, Any]:
         """Finalize energy, thermal, and disclaimer report for `total_tokens`."""
         strict = self._fail_closed if fail_closed is None else bool(fail_closed)
+        use_clock = self._extended_telemetry if include_clock_regime is None else bool(include_clock_regime)
         if not self.nvml_ok or self.err_code:
             code = self.err_code or "ERR_NVML_UNAVAILABLE"
             msg = self.err_msg or "NVML profiler did not initialize cleanly"
@@ -637,7 +1066,8 @@ class NvmlEnergyProfiler:
             samples = list(self._samples)
         wall_s = (self._t1 - self._t0) if self._t1 > self._t0 else None
         try:
-            report = summarize_nvml_samples(
+            summarizer = summarize_nvml_clock_samples if use_clock else summarize_nvml_samples
+            report = summarizer(
                 samples,
                 total_tokens=total_tokens,
                 wall_s=wall_s,
@@ -648,9 +1078,11 @@ class NvmlEnergyProfiler:
             )
             validate_nvml_energy_report(report, require_positive_temp=require_positive_temp)
             return report
-        except NvmlProfilerError as exc:
+        except SiliSenseValueError as exc:
             if strict:
-                raise
+                if isinstance(exc, NvmlProfilerError):
+                    raise
+                raise NvmlProfilerError(exc.code, exc.message, exit_code=exc.exit_code) from exc
             return {
                 "schema": NVML_PROFILER_SCHEMA,
                 "nvml_ok": False,

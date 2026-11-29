@@ -157,6 +157,108 @@ class TestResourceGuardR5(unittest.TestCase):
             if fd is not None:
                 _release_lock(fd)
 
+    def test_04_require_gpu_clock_stable_gate_and_cli(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="silisense_rg_clk_") as tmp_str:
+            tmp = Path(tmp_str)
+            mem_ok = tmp / "meminfo"
+            mem_ok.write_text("MemTotal: 32535272 kB\nMemAvailable: 22320192 kB\n", encoding="utf-8")
+            psi_ok = tmp / "psi"
+            psi_ok.write_text("some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n", encoding="utf-8")
+
+            with self.assertRaises(HostResourceGuardError) as missing_idle:
+                evaluate_host_resources(
+                    min_mem_gib=12.0,
+                    require_gpu_idle=False,
+                    require_gpu_clock_stable=True,
+                    lock_path=tmp / "a.lock",
+                    meminfo_path=mem_ok,
+                    psi_path=psi_ok,
+                    skip_proc_scan=True,
+                )
+            self.assertEqual(missing_idle.exception.code, "INVALID_ARGUMENT")
+
+            with self.assertRaises(HostResourceGuardError) as bad_settle:
+                evaluate_host_resources(
+                    min_mem_gib=12.0,
+                    require_gpu_idle=True,
+                    require_gpu_clock_stable=True,
+                    settle_seconds=11.0,
+                    lock_path=tmp / "b.lock",
+                    meminfo_path=mem_ok,
+                    psi_path=psi_ok,
+                    skip_proc_scan=True,
+                    gpu_probe=lambda: (2.0, []),
+                    clock_probe=lambda: {"stable": True, "status": "STABLE_IDLE", "reasons": []},
+                )
+            self.assertEqual(bad_settle.exception.code, "INVALID_ARGUMENT")
+
+            for bad_status in (
+                "UNSTABLE_EXTERNAL_CLOCK_CLAMP",
+                "UNSTABLE_THERMAL_THROTTLED",
+                "UNSTABLE_POWER_CAPPED",
+                "UNSTABLE_THROTTLED_OR_UNKNOWN_REASON",
+                "UNSTABLE_TELEMETRY_INCOMPLETE",
+                "UNSTABLE_IDLE_TRANSITION",
+                "UNSTABLE_DYNAMIC_BOOST_COLLAPSE",
+            ):
+                with self.assertRaises(HostResourceGuardError) as unstable_ctx:
+                    evaluate_host_resources(
+                        min_mem_gib=12.0,
+                        require_gpu_idle=True,
+                        require_gpu_clock_stable=True,
+                        lock_path=tmp / "c.lock",
+                        meminfo_path=mem_ok,
+                        psi_path=psi_ok,
+                        skip_proc_scan=True,
+                        gpu_probe=lambda: (2.0, []),
+                        clock_probe=lambda s=bad_status: {"stable": False, "status": s, "reasons": [s]},
+                    )
+                self.assertEqual(unstable_ctx.exception.code, "CLOCK_REGIME_UNSTABLE")
+
+            rep_ok, held_ok = evaluate_host_resources(
+                min_mem_gib=12.0,
+                require_gpu_idle=True,
+                require_gpu_clock_stable=True,
+                lock_path=tmp / "d.lock",
+                meminfo_path=mem_ok,
+                psi_path=psi_ok,
+                skip_proc_scan=True,
+                gpu_probe=lambda: (2.0, []),
+                clock_probe=lambda: {"stable": True, "status": "STABLE_IDLE", "reasons": ["GPU_IDLE_STATE"]},
+            )
+            self.assertTrue(rep_ok["passed"])
+            self.assertIsNone(held_ok)
+            self.assertTrue(rep_ok["require_gpu_clock_stable"])
+            self.assertEqual(rep_ok["gpu_clock_stability"]["status"], "STABLE_IDLE")
+
+            # CLI verification for --require-gpu-clock-stable without --require-gpu-idle
+            script_path = REPO_ROOT / "silisense" / "resource_guard.py"
+            proc_bad = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(script_path),
+                    "--check",
+                    "--require-gpu-clock-stable",
+                    "--lock-file",
+                    str(tmp / "cli.lock"),
+                    "--meminfo-file",
+                    str(mem_ok),
+                    "--psi-file",
+                    str(psi_ok),
+                    "--skip-proc-scan",
+                    "--json",
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(proc_bad.returncode, 2)
+            self.assertEqual(json.loads(proc_bad.stdout)["error"], "INVALID_ARGUMENT")
+
 
 if __name__ == "__main__":
     unittest.main()
